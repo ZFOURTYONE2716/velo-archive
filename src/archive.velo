@@ -1,0 +1,40 @@
+// Archive reading and writing, pure Velo: ZIP (zip.velo) and TAR
+// (tar.velo).
+//
+//   var b = zip_new()
+//   zip_add(b, "hello.txt", "hello archive")
+//   var bytes = zip_bytes(b)
+//   var arc = zip_read(bytes)
+
+import "zip.velo"
+import "tar.velo"
+
+// archive_format sniffs the container format from the leading bytes:
+// "zip", "tar", or "" when neither signature matches.
+dfn archive_format(data: Str) -> Str:
+    if len(data) >= 4 and data[0] == 80 and data[1] == 75:
+        if data[2] == 3 and data[3] == 4:
+            return "zip"
+        elif data[2] == 5 and data[3] == 6:
+            return "zip"
+    if len(data) >= 265 and data[257] == 117 and data[258] == 115 and data[259] == 116 and data[260] == 97 and data[261] == 114:
+        return "tar"
+    return ""
+
+dfn archive_is_zip(data: Str) -> Bool:
+    return archive_format(data) == "zip"
+
+dfn archive_is_tar(data: Str) -> Bool:
+    return archive_format(data) == "tar"
+
+// tar_gz_bytes serializes a tar builder and wraps it in gzip (.tar.gz).
+dfn tar_gz_bytes(b: TarBuilder) -> Str:
+    return gzip_encode(tar_bytes(b))
+
+// tar_gz_read inflates a gzip stream and parses the tar inside (.tar.gz).
+dfn tar_gz_read(data: Str) -> TarArc:
+    var err = make_array(1, "")
+    var raw = gzip_decode_or_err(data, err)
+    if len(err[0]) > 0:
+        return TarArc(false, "tar.gz: " + err[0], make_array(0, tar_blank()))
+    return tar_read(raw)

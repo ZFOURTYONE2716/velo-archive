@@ -1,0 +1,365 @@
+// ZIP archive reading and writing (PKWARE APPNOTE), pure Velo.
+//
+// Reading parses the central directory and extracts every entry stored with
+// method 0 (stored) or 8 (deflate), verifying each CRC-32. Writing produces
+// a standard ZIP: entries are deflated when that is smaller, or stored.
+//
+//   var b = zip_new()
+//   zip_add(b, "docs/hello.txt", "hello archive")
+//   var bytes = zip_bytes(b)
+//   var arc = zip_read(bytes)
+//   println(arc.entries[0].data)
+
+import "std:hash"
+import "pkg:compress"
+
+const ZIP_STORED = 0
+const ZIP_DEFLATED = 8
+const ZIP_AUTO = 0 - 1
+
+struct ZipEntry:
+    name: Str
+    data: Str
+    method: Int
+    crc: Int
+    compSize: Int
+    size: Int
+    modTime: Int
+    modDate: Int
+    dir: Bool
+
+struct ZipArc:
+    ok: Bool
+    err: Str
+    entries: [ZipEntry]
+
+struct ZipBuilder:
+    entries: [ZipEntry]
+
+dfn zip_blank() -> ZipEntry:
+    return ZipEntry("", "", ZIP_STORED, 0, 0, 0, 0, 33, false)
+
+dfn zip_fail(msg: Str) -> ZipArc:
+    return ZipArc(false, msg, make_array(0, zip_blank()))
+
+dfn zip_rd16(b: Str, at: Int) -> Int:
+    return b[at] | (b[at + 1] << 8)
+
+dfn zip_rd32(b: Str, at: Int) -> Int:
+    return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+
+dfn zip_wr16(out: [Int], v: Int) -> Unit:
+    push(out, v & 255)
+    push(out, (v >> 8) & 255)
+    return
+
+dfn zip_wr32(out: [Int], v: Int) -> Unit:
+    push(out, v & 255)
+    push(out, (v >> 8) & 255)
+    push(out, (v >> 16) & 255)
+    push(out, (v >> 24) & 255)
+    return
+
+dfn zip_wr_str(out: [Int], s: Str) -> Unit:
+    var i = 0
+    while i < len(s):
+        push(out, s[i] & 255)
+        i = i + 1
+    return
+
+// zip_inflate_raw inflates a raw deflate stream (ZIP compression method 8)
+// through the inflater primitives of pkg:compress.
+dfn zip_inflate_raw(data: Str, err: [Str]) -> Str:
+    var b: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(data):
+        push(b, data[i])
+        i = i + 1
+    var ist = make_array(4, 0)
+    ist[0] = 0
+    var out: [Int] = make_array(0, 0)
+    var done = false
+    while not done:
+        var bfinal = gzbReadBits(b, ist, 1)
+        var btype = gzbReadBits(b, ist, 2)
+        if ist[3] != 0 or btype == 3:
+            err[0] = "zip: corrupt deflate stream"
+            return ""
+        if not gzbBlock(b, ist, out, btype):
+            err[0] = "zip: corrupt deflate stream"
+            return ""
+        if bfinal != 0:
+            done = true
+    return str_from_bytes(out)
+
+// zip_clean_name normalizes separators to '/' and drops leading '/' and
+// './' so archive paths stay relative and portable.
+dfn zip_clean_name(name: Str) -> Str:
+    var s = name
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        var c = s[i] & 255
+        if c == 92:
+            c = 47
+        push(out, c)
+        i = i + 1
+    s = str_from_bytes(out)
+    var changed = true
+    while changed:
+        changed = false
+        if len(s) > 0 and s[0] == 47:
+            s = slice(s, 1, len(s))
+            changed = true
+        if len(s) > 1 and s[0] == 46 and s[1] == 47:
+            s = slice(s, 2, len(s))
+            changed = true
+    return s
+
+// zip_read parses a ZIP archive from memory. Entries are extracted and
+// checked against their stored CRC-32 while reading.
+dfn zip_read(data: Str) -> ZipArc:
+    var n = len(data)
+    if n < 22:
+        return zip_fail("zip: input too short")
+    // locate the end-of-central-directory record: it sits in the last
+    // 22 bytes plus up to 65535 bytes of archive comment
+    var eocd = 0 - 1
+    var scan = n - 22
+    var limit = n - 22 - 65535
+    if limit < 0:
+        limit = 0
+    var found = false
+    while scan >= limit and not found:
+        if data[scan] == 80 and data[scan + 1] == 75 and data[scan + 2] == 5 and data[scan + 3] == 6:
+            eocd = scan
+            found = true
+        else:
+            scan = scan - 1
+    if eocd < 0:
+        return zip_fail("zip: end of central directory not found")
+    var disk = zip_rd16(data, eocd + 4)
+    var cdDisk = zip_rd16(data, eocd + 6)
+    var countDisk = zip_rd16(data, eocd + 8)
+    var count = zip_rd16(data, eocd + 10)
+    var cdSize = zip_rd32(data, eocd + 12)
+    var cdOff = zip_rd32(data, eocd + 16)
+    if disk != 0 or cdDisk != 0 or countDisk != count:
+        return zip_fail("zip: multi-disk archives are not supported")
+    if count == 65535 or cdSize == 4294967295 or cdOff == 4294967295:
+        return zip_fail("zip: zip64 archives are not supported")
+    if cdOff + cdSize > n:
+        return zip_fail("zip: central directory out of range")
+    var entries: [ZipEntry] = make_array(0, zip_blank())
+    var pos = cdOff
+    var i = 0
+    while i < count:
+        if pos + 46 > n:
+            return zip_fail("zip: truncated central directory")
+        if data[pos] != 80 or data[pos + 1] != 75 or data[pos + 2] != 1 or data[pos + 3] != 2:
+            return zip_fail("zip: bad central directory signature")
+        var flags = zip_rd16(data, pos + 8)
+        var method = zip_rd16(data, pos + 10)
+        var mtime = zip_rd16(data, pos + 12)
+        var mdate = zip_rd16(data, pos + 14)
+        var crc = zip_rd32(data, pos + 16)
+        var csize = zip_rd32(data, pos + 20)
+        var usize = zip_rd32(data, pos + 24)
+        var nameLen = zip_rd16(data, pos + 28)
+        var extraLen = zip_rd16(data, pos + 30)
+        var cmtLen = zip_rd16(data, pos + 32)
+        var lho = zip_rd32(data, pos + 42)
+        if pos + 46 + nameLen > n:
+            return zip_fail("zip: truncated central directory entry")
+        var name = slice(data, pos + 46, pos + 46 + nameLen)
+        if (flags & 1) != 0:
+            return zip_fail("zip: encrypted entry not supported: " + name)
+        if method != ZIP_STORED and method != ZIP_DEFLATED:
+            return zip_fail("zip: unsupported compression method " + str(method) + " for " + name)
+        if csize == 4294967295 or usize == 4294967295 or lho == 4294967295:
+            return zip_fail("zip: zip64 entry not supported: " + name)
+        if lho + 30 > n:
+            return zip_fail("zip: local header out of range for " + name)
+        if data[lho] != 80 or data[lho + 1] != 75 or data[lho + 2] != 3 or data[lho + 3] != 4:
+            return zip_fail("zip: bad local header signature for " + name)
+        var lnameLen = zip_rd16(data, lho + 26)
+        var lextraLen = zip_rd16(data, lho + 28)
+        var dstart = lho + 30 + lnameLen + lextraLen
+        if dstart + csize > n:
+            return zip_fail("zip: truncated entry data for " + name)
+        var comp = slice(data, dstart, dstart + csize)
+        var plain = comp
+        if method == ZIP_DEFLATED:
+            var derr = make_array(1, "")
+            plain = zip_inflate_raw(comp, derr)
+            if len(derr[0]) > 0:
+                return zip_fail(derr[0] + ": " + name)
+        if len(plain) != usize:
+            return zip_fail("zip: size mismatch for " + name)
+        if crc32(plain) != crc:
+            return zip_fail("zip: CRC mismatch for " + name)
+        var isdir = false
+        if len(name) > 0 and name[len(name) - 1] == 47:
+            isdir = true
+        push(entries, ZipEntry(name, plain, method, crc, csize, usize, mtime, mdate, isdir))
+        pos = pos + 46 + nameLen + extraLen + cmtLen
+        i = i + 1
+    return ZipArc(true, "", entries)
+
+// zip_new creates an empty archive builder.
+dfn zip_new() -> ZipBuilder:
+    return ZipBuilder(make_array(0, zip_blank()))
+
+// zip_add_full appends an entry. method is ZIP_STORED, ZIP_DEFLATED or
+// ZIP_AUTO (-1: deflate only when it makes the payload smaller).
+dfn zip_add_full(b: ZipBuilder, name: Str, data: Str, method: Int, modTime: Int, modDate: Int) -> Int:
+    push(b.entries, ZipEntry(zip_clean_name(name), data, method, 0, 0, len(data), modTime, modDate, false))
+    return len(b.entries) - 1
+
+// zip_add appends a file; the smaller of stored and deflated is written.
+dfn zip_add(b: ZipBuilder, name: Str, data: Str) -> Int:
+    return zip_add_full(b, name, data, ZIP_AUTO, 0, 33)
+
+// zip_add_stored appends a file stored without compression.
+dfn zip_add_stored(b: ZipBuilder, name: Str, data: Str) -> Int:
+    return zip_add_full(b, name, data, ZIP_STORED, 0, 33)
+
+// zip_add_dir appends a directory entry (name ending in '/').
+dfn zip_add_dir(b: ZipBuilder, name: Str) -> Int:
+    var n = zip_clean_name(name)
+    if len(n) == 0:
+        n = "/"
+    if n[len(n) - 1] != 47:
+        n = n + "/"
+    var idx = zip_add_full(b, n, "", ZIP_STORED, 0, 33)
+    b.entries[idx].dir = true
+    return idx
+
+// zip_bytes serializes the builder into a ZIP archive.
+dfn zip_bytes(b: ZipBuilder) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var cd: [Int] = make_array(0, 0)
+    var count = 0
+    var i = 0
+    while i < len(b.entries):
+        var e = b.entries[i]
+        var name = e.name
+        if e.dir and (len(name) == 0 or name[len(name) - 1] != 47):
+            name = name + "/"
+        if len(name) > 0:
+            var method = e.method
+            var payload = e.data
+            var usize = len(e.data)
+            if e.dir:
+                method = ZIP_STORED
+                payload = ""
+                usize = 0
+            else:
+                if method == ZIP_AUTO:
+                    var z = deflate_encode(e.data)
+                    if len(z) < len(e.data):
+                        method = ZIP_DEFLATED
+                        payload = z
+                    else:
+                        method = ZIP_STORED
+                        payload = e.data
+                elif method == ZIP_DEFLATED:
+                    payload = deflate_encode(e.data)
+                else:
+                    method = ZIP_STORED
+                    payload = e.data
+            var crc = crc32(e.data)
+            if e.dir:
+                crc = crc32("")
+            var flags = 0
+            var j = 0
+            while j < len(name):
+                if name[j] >= 128:
+                    flags = 2048
+                j = j + 1
+            e.method = method
+            e.crc = crc
+            e.compSize = len(payload)
+            e.size = usize
+            var offset = len(out)
+            // local file header
+            zip_wr32(out, 0x04034b50)
+            zip_wr16(out, 20)
+            zip_wr16(out, flags)
+            zip_wr16(out, method)
+            zip_wr16(out, e.modTime)
+            zip_wr16(out, e.modDate)
+            zip_wr32(out, crc)
+            zip_wr32(out, len(payload))
+            zip_wr32(out, usize)
+            zip_wr16(out, len(name))
+            zip_wr16(out, 0)
+            zip_wr_str(out, name)
+            zip_wr_str(out, payload)
+            // central directory record
+            zip_wr32(cd, 0x02014b50)
+            zip_wr16(cd, 20)
+            zip_wr16(cd, 20)
+            zip_wr16(cd, flags)
+            zip_wr16(cd, method)
+            zip_wr16(cd, e.modTime)
+            zip_wr16(cd, e.modDate)
+            zip_wr32(cd, crc)
+            zip_wr32(cd, len(payload))
+            zip_wr32(cd, usize)
+            zip_wr16(cd, len(name))
+            zip_wr16(cd, 0)
+            zip_wr16(cd, 0)
+            zip_wr16(cd, 0)
+            zip_wr16(cd, 0)
+            zip_wr32(cd, 0)
+            zip_wr32(cd, offset)
+            zip_wr_str(cd, name)
+            count = count + 1
+        i = i + 1
+    var cdStart = len(out)
+    var k = 0
+    while k < len(cd):
+        push(out, cd[k])
+        k = k + 1
+    // end of central directory
+    zip_wr32(out, 0x06054b50)
+    zip_wr16(out, 0)
+    zip_wr16(out, 0)
+    zip_wr16(out, count)
+    zip_wr16(out, count)
+    zip_wr32(out, len(cd))
+    zip_wr32(out, cdStart)
+    zip_wr16(out, 0)
+    return str_from_bytes(out)
+
+// zip_find returns the index of the entry named name, or -1.
+dfn zip_find(arc: ZipArc, name: Str) -> Int:
+    var i = 0
+    while i < len(arc.entries):
+        if arc.entries[i].name == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn zip_has(arc: ZipArc, name: Str) -> Bool:
+    return zip_find(arc, name) >= 0
+
+// zip_data returns the extracted bytes of name, or "" when missing.
+dfn zip_data(arc: ZipArc, name: Str) -> Str:
+    var i = zip_find(arc, name)
+    if i < 0:
+        return ""
+    return arc.entries[i].data
+
+// zip_names returns the entry names in central-directory order.
+dfn zip_names(arc: ZipArc) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var i = 0
+    while i < len(arc.entries):
+        push(out, arc.entries[i].name)
+        i = i + 1
+    return out
+
+dfn zip_count(arc: ZipArc) -> Int:
+    return len(arc.entries)

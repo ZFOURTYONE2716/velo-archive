@@ -1,0 +1,10 @@
+[package]
+name = "archive"
+version = "0.1.0"
+description = "ZIP and TAR archive reading and writing, pure Velo."
+type = "lib"
+entry = "src/archive.velo"
+src = "src"
+
+[dependencies]
+compress = "github:ZFOURTYONE2716/velo-compress"

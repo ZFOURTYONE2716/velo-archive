@@ -1,0 +1,205 @@
+// ZIP and TAR archive tests, fully headless: round trips for stored and
+// deflated entries, ustar prefix splits, pax and GNU long names, error
+// paths, gzip-wrapped tar, and decoding of archives produced by an
+// independent implementation (tests/fixtures).
+import "pkg:archive"
+import "std:fs"
+import "std:hash"
+import "std:test"
+
+dfn make_bytes(n: Int) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < n:
+        push(out, i % 256)
+        i = i + 1
+    return str_from_bytes(out)
+
+dfn make_text(n: Int) -> Str:
+    var s = ""
+    var i = 0
+    while i < n:
+        s = s + "the quick brown fox jumps over the lazy dog " + str(i) + "\n"
+        i = i + 1
+    return s
+
+dfn repeat(s: Str, n: Int) -> Str:
+    var out = ""
+    var i = 0
+    while i < n:
+        out = out + s
+        i = i + 1
+    return out
+
+dfn repeat_path(prefix: Str, part: Str, n: Int, tail: Str) -> Str:
+    var out = prefix
+    var i = 0
+    while i < n:
+        out = out + part
+        i = i + 1
+    return out + tail
+
+dfn flip_byte(s: Str, at: Int) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(s):
+        if i == at:
+            push(out, (s[i] ^ 1) & 255)
+        else:
+            push(out, s[i] & 255)
+        i = i + 1
+    return str_from_bytes(out)
+
+// --- ZIP round trip ---
+var text = make_text(40)
+var bin = make_bytes(1024)
+var zb = zip_new()
+zip_add(zb, "docs/hello.txt", text)
+zip_add(zb, "bin/data.bin", bin)
+zip_add_stored(zb, "stored.txt", text)
+zip_add(zb, "empty.txt", "")
+zip_add_dir(zb, "docs/empty")
+zip_add_full(zb, "café.txt", "unicode name", ZIP_DEFLATED, 0, 33)
+zip_add(zb, "\\windows\\path.txt", "normalized")
+var zbytes = zip_bytes(zb)
+assert_eq_str(archive_format(zbytes), "zip", "zip signature detected")
+assert_true(archive_is_zip(zbytes), "archive_is_zip")
+assert_true(not archive_is_tar(zbytes), "zip is not tar")
+var zarc = zip_read(zbytes)
+assert_true(zarc.ok, "zip reads back: " + zarc.err)
+assert_eq_int(zip_count(zarc), 7, "zip entry count")
+assert_true(zarc.entries[0].method == ZIP_DEFLATED, "compressible text is deflated")
+assert_true(zarc.entries[0].compSize < zarc.entries[0].size, "deflate shrinks text")
+assert_eq_int(zarc.entries[2].method, ZIP_STORED, "stored entry stays stored")
+assert_eq_int(zarc.entries[2].compSize, zarc.entries[2].size, "stored compSize equals size")
+assert_eq_str(zip_data(zarc, "docs/hello.txt"), text, "text round trip")
+assert_true(zip_data(zarc, "bin/data.bin") == bin, "binary round trip")
+assert_eq_str(zip_data(zarc, "empty.txt"), "", "empty entry")
+assert_true(zip_has(zarc, "docs/empty/"), "directory entry keeps trailing slash")
+assert_true(zarc.entries[4].dir, "directory flag")
+assert_true(zip_has(zarc, "café.txt"), "utf-8 name round trip")
+assert_eq_str(zip_data(zarc, "café.txt"), "unicode name", "utf-8 entry data")
+assert_true(zip_has(zarc, "windows/path.txt"), "backslashes and leading slash normalized")
+assert_eq_int(zarc.entries[0].crc, crc32(text), "crc matches std:hash")
+assert_eq_int(zip_find(zarc, "missing"), 0 - 1, "missing entry index is -1")
+assert_true(not zip_has(zarc, "missing"), "missing entry")
+assert_eq_int(len(zip_names(zarc)), 7, "zip_names count")
+
+// empty archive
+var zempty = zip_bytes(zip_new())
+var ze = zip_read(zempty)
+assert_true(ze.ok, "empty zip reads back")
+assert_eq_int(zip_count(ze), 0, "empty zip has no entries")
+assert_eq_int(len(zempty), 22, "empty zip is the end record only")
+
+// --- ZIP error paths ---
+var zbad = zip_read("hello")
+assert_true(not zbad.ok, "short input is rejected")
+assert_true(len(zbad.err) > 0, "short input carries an error")
+var ztrunc = zip_read(slice(zbytes, 0, len(zbytes) - 10))
+assert_true(not ztrunc.ok, "truncated archive is rejected")
+
+var zone = zip_new()
+zip_add_stored(zone, "a.txt", "hello world")
+var zob = zip_bytes(zone)
+var zcrc = zip_read(flip_byte(zob, 30 + 5 + 1))
+assert_true(not zcrc.ok, "corrupted stored payload fails CRC")
+assert_true(len(zcrc.err) > 0, "CRC failure carries an error")
+
+var zdef = zip_new()
+zip_add_full(zdef, "a.txt", make_text(40), ZIP_DEFLATED, 0, 33)
+var zdb = zip_bytes(zdef)
+var zbads = zip_read(flip_byte(zdb, 30 + 5 + 2))
+assert_true(not zbads.ok, "corrupted deflate stream is rejected")
+
+// --- ZIP fixture written by Python zipfile ---
+var pyz = zip_read(read_text("tests/fixtures/py.zip"))
+assert_true(pyz.ok, "python zip reads: " + pyz.err)
+assert_eq_int(zip_count(pyz), 6, "python zip entry count")
+assert_eq_str(zip_data(pyz, "hello.txt"), repeat("hello from python zip\n", 10), "python deflated text")
+assert_true(zip_data(pyz, "stored.bin") == make_bytes(256), "python stored bytes")
+assert_eq_str(zip_data(pyz, "dir/inner.txt"), "nested content", "python nested entry")
+assert_eq_str(zip_data(pyz, "café.txt"), "utf-8 name", "python utf-8 entry")
+assert_eq_int(pyz.entries[0].method, ZIP_DEFLATED, "python method deflate")
+assert_eq_int(pyz.entries[1].method, ZIP_STORED, "python method stored")
+assert_eq_str(zip_data(pyz, "empty.txt"), "", "python empty deflated entry")
+assert_true(zip_has(pyz, "docs/") and pyz.entries[5].dir, "python directory entry")
+
+// --- TAR round trip ---
+var longPath = repeat_path("project/", "deep/", 22, "file.txt")
+var hugePath = repeat_path("project/", "long/", 55, "tail.txt")
+assert_true(len(longPath) > 100, "long path exceeds the name field")
+assert_true(len(hugePath) > 255, "huge path needs a pax header")
+var tb = tar_new()
+tar_add(tb, "readme.txt", "hello tar archive\n")
+tar_add_full(tb, "run.sh", "#!/bin/sh\necho hi\n", 493, 1700000000)
+tar_add(tb, "bin/blob.bin", bin)
+tar_add_dir(tb, "docs")
+tar_add(tb, "docs/inner.txt", "nested")
+tar_add(tb, longPath, "long name body")
+tar_add(tb, hugePath, "pax body")
+tar_add(tb, "café.txt", "unicode")
+var tbytes = tar_bytes(tb)
+assert_eq_str(archive_format(tbytes), "tar", "tar signature detected")
+assert_true(archive_is_tar(tbytes), "archive_is_tar")
+assert_true(not archive_is_zip(tbytes), "tar is not zip")
+assert_eq_int(len(tbytes) % 512, 0, "tar is block aligned")
+assert_true(tar_bytes(tb) == tbytes, "tar output is deterministic")
+var tarc = tar_read(tbytes)
+assert_true(tarc.ok, "tar reads back: " + tarc.err)
+assert_eq_int(tar_count(tarc), 8, "tar entry count")
+assert_eq_str(tar_data(tarc, "readme.txt"), "hello tar archive\n", "tar text round trip")
+assert_true(tar_data(tarc, "bin/blob.bin") == bin, "tar binary round trip")
+assert_eq_str(tar_data(tarc, longPath), "long name body", "ustar prefix split round trip")
+assert_eq_str(tar_data(tarc, hugePath), "pax body", "pax long name round trip")
+assert_eq_str(tar_data(tarc, "café.txt"), "unicode", "tar utf-8 name round trip")
+assert_true(tar_has(tarc, "docs/"), "tar directory name gets slash")
+assert_true(tarc.entries[3].dir, "tar directory flag")
+var runIdx = tar_find(tarc, "run.sh")
+assert_eq_int(tarc.entries[runIdx].mode, 493, "tar mode preserved")
+assert_eq_int(tarc.entries[runIdx].mtime, 1700000000, "tar mtime preserved")
+assert_eq_int(tar_find(tarc, "missing"), 0 - 1, "missing tar entry index is -1")
+assert_eq_int(len(tar_names(tarc)), 8, "tar_names count")
+
+// --- TAR error paths ---
+var tbad = tar_read(flip_byte(tbytes, 1))
+assert_true(not tbad.ok, "tar checksum mismatch is rejected")
+assert_true(len(tbad.err) > 0, "tar checksum failure carries an error")
+var ttrunc = tar_read(slice(tbytes, 0, 512 + 10))
+assert_true(not ttrunc.ok, "truncated tar header is rejected")
+var tshort = tar_read("short")
+assert_true(not tshort.ok, "short tar input is rejected")
+
+// --- TAR fixtures written by Python tarfile ---
+var paxName = repeat_path("project/", "long/", 55, "tail.txt")
+var ptar = tar_read(read_text("tests/fixtures/py_pax.tar"))
+assert_true(ptar.ok, "python pax tar reads: " + ptar.err)
+assert_eq_int(tar_count(ptar), 6, "python pax tar entry count")
+assert_true(tar_has(ptar, "project/") and ptar.entries[0].dir, "python pax directory")
+assert_eq_str(tar_data(ptar, "project/readme.txt"), "readme content\n", "python pax text")
+assert_eq_str(tar_data(ptar, "project/run.sh"), "#!/bin/sh\necho hi\n", "python pax script")
+assert_eq_int(ptar.entries[2].mode, 493, "python pax executable mode")
+assert_eq_int(ptar.entries[2].mtime, 1700000000, "python pax mtime")
+assert_eq_str(tar_data(ptar, paxName), "pax!!", "python pax long name")
+assert_eq_str(tar_data(ptar, "project/café.txt"), "unicode body", "python pax utf-8 name")
+assert_eq_str(tar_data(ptar, "project/empty.txt"), "", "python pax empty file")
+
+var gnuName = repeat_path("project/", "deep/", 22, "file.txt")
+var gtar = tar_read(read_text("tests/fixtures/py_gnu.tar"))
+assert_true(gtar.ok, "python gnu tar reads: " + gtar.err)
+assert_eq_int(tar_count(gtar), 2, "python gnu tar entry count")
+assert_eq_str(tar_data(gtar, gnuName), "gnu!", "python gnu long name")
+assert_eq_str(tar_data(gtar, "project/plain.txt"), "gnu normal", "python gnu normal entry")
+assert_eq_int(gtar.entries[1].mode, 416, "python gnu mode")
+
+// --- tar.gz integration ---
+var tgz = tar_gz_bytes(tb)
+assert_true(len(tgz) < len(tbytes), "gzip shrinks the tar")
+var garc = tar_gz_read(tgz)
+assert_true(garc.ok, "tar.gz reads back: " + garc.err)
+assert_eq_str(tar_data(garc, "readme.txt"), "hello tar archive\n", "tar.gz text round trip")
+assert_eq_str(tar_data(garc, longPath), "long name body", "tar.gz long name round trip")
+var gbad = tar_gz_read("not gzip")
+assert_true(not gbad.ok, "bad gzip stream is rejected")
+
+println("archive_test: ok")

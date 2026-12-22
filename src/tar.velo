@@ -1,0 +1,407 @@
+// TAR archive reading and writing (POSIX ustar, plus pax and GNU long
+// names), pure Velo.
+//
+// Reading validates every header checksum and accepts ustar prefix splits,
+// pax extended headers ('x') and GNU long names ('L'). Writing emits ustar
+// headers, falling back to a pax extended header for paths that do not fit
+// the name and prefix fields.
+//
+//   var b = tar_new()
+//   tar_add(b, "docs/hello.txt", "hello archive")
+//   var bytes = tar_bytes(b)
+//   var arc = tar_read(bytes)
+//   println(arc.entries[0].data)
+
+const TAR_BLOCK = 512
+
+struct TarEntry:
+    name: Str
+    data: Str
+    mode: Int
+    mtime: Int
+    dir: Bool
+
+struct TarArc:
+    ok: Bool
+    err: Str
+    entries: [TarEntry]
+
+struct TarBuilder:
+    entries: [TarEntry]
+
+dfn tar_blank() -> TarEntry:
+    return TarEntry("", "", 420, 0, false)
+
+dfn tar_fail(msg: Str) -> TarArc:
+    return TarArc(false, msg, make_array(0, tar_blank()))
+
+dfn tar_pow10(n: Int) -> Int:
+    var v = 1
+    var i = 0
+    while i < n:
+        v = v * 10
+        i = i + 1
+    return v
+
+// tar_octal_val parses a NUL/space terminated octal field.
+dfn tar_octal_val(s: Str) -> Int:
+    var v = 0
+    var i = 0
+    var started = false
+    while i < len(s):
+        var c = s[i]
+        if c == 0:
+            return v
+        elif c == 32:
+            if started:
+                return v
+        elif c < 48 or c > 55:
+            return v
+        else:
+            v = v * 8 + (c - 48)
+            started = true
+        i = i + 1
+    return v
+
+dfn tar_cstr(data: Str, at: Int, limit: Int) -> Str:
+    var n = 0
+    while n < limit and data[at + n] != 0:
+        n = n + 1
+    return slice(data, at, at + n)
+
+dfn tar_trim_nul(s: Str) -> Str:
+    var n = len(s)
+    while n > 0 and s[n - 1] == 0:
+        n = n - 1
+    return slice(s, 0, n)
+
+// tar_clean_name normalizes separators to '/' and drops leading '/' and
+// './' so archive paths stay relative and portable.
+dfn tar_clean_name(name: Str) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(name):
+        var c = name[i] & 255
+        if c == 92:
+            c = 47
+        push(out, c)
+        i = i + 1
+    var s = str_from_bytes(out)
+    var changed = true
+    while changed:
+        changed = false
+        if len(s) > 0 and s[0] == 47:
+            s = slice(s, 1, len(s))
+            changed = true
+        if len(s) > 1 and s[0] == 46 and s[1] == 47:
+            s = slice(s, 2, len(s))
+            changed = true
+    return s
+
+// tar_name_plan reports how a path fits the ustar header fields:
+// 0 when it fits the 100-byte name field, a positive value p when it
+// splits at the slash at index p (prefix = [0, p), name = [p+1, end)),
+// and -1 when a pax extended header is required.
+dfn tar_name_plan(name: Str) -> Int:
+    var n = len(name)
+    if n <= 100:
+        return 0
+    var start = n - 101
+    if start < 1:
+        start = 1
+    var p = start
+    while p <= 155 and p < n - 1:
+        if name[p] == 47:
+            return p
+        p = p + 1
+    return 0 - 1
+
+// tar_pax_record formats one pax extended header record:
+// "<len> <key>=<value>\n" where <len> counts the whole record.
+dfn tar_pax_record(key: Str, val: Str) -> Str:
+    var bodyLen = 1 + len(key) + 1 + len(val) + 1
+    var digits = 1
+    while bodyLen + digits >= tar_pow10(digits):
+        digits = digits + 1
+    return str(bodyLen + digits) + " " + key + "=" + val + "\n"
+
+dfn tar_put_octal(hdr: [Int], at: Int, width: Int, v: Int) -> Unit:
+    var i = width - 2
+    var x = v
+    while i >= 0:
+        hdr[at + i] = 48 + (x % 8)
+        x = x / 8
+        i = i - 1
+    hdr[at + width - 1] = 0
+    return
+
+dfn tar_write_header(out: [Int], nameField: Str, prefixField: Str, mode: Int, size: Int, mtime: Int, typeflag: Int) -> Unit:
+    var hdr = make_array(TAR_BLOCK, 0)
+    var i = 0
+    while i < len(nameField) and i < 100:
+        hdr[i] = nameField[i] & 255
+        i = i + 1
+    tar_put_octal(hdr, 100, 8, mode)
+    tar_put_octal(hdr, 108, 8, 0)
+    tar_put_octal(hdr, 116, 8, 0)
+    tar_put_octal(hdr, 124, 12, size)
+    tar_put_octal(hdr, 136, 12, mtime)
+    // checksum field is spaces while the header sum is computed
+    var k = 148
+    while k < 156:
+        hdr[k] = 32
+        k = k + 1
+    hdr[156] = typeflag
+    // magic "ustar\0" and version "00"
+    hdr[257] = 117
+    hdr[258] = 115
+    hdr[259] = 116
+    hdr[260] = 97
+    hdr[261] = 114
+    hdr[262] = 0
+    hdr[263] = 48
+    hdr[264] = 48
+    tar_put_octal(hdr, 329, 8, 0)
+    tar_put_octal(hdr, 337, 8, 0)
+    i = 0
+    while i < len(prefixField) and i < 155:
+        hdr[345 + i] = prefixField[i] & 255
+        i = i + 1
+    var sum = 0
+    k = 0
+    while k < TAR_BLOCK:
+        sum = sum + hdr[k]
+        k = k + 1
+    var x = sum
+    var d = 5
+    while d >= 0:
+        hdr[148 + d] = 48 + (x % 8)
+        x = x / 8
+        d = d - 1
+    hdr[154] = 0
+    hdr[155] = 32
+    k = 0
+    while k < TAR_BLOCK:
+        push(out, hdr[k])
+        k = k + 1
+    return
+
+dfn tar_write_data(out: [Int], data: Str) -> Unit:
+    var i = 0
+    while i < len(data):
+        push(out, data[i] & 255)
+        i = i + 1
+    var pad = (TAR_BLOCK - (len(data) % TAR_BLOCK)) % TAR_BLOCK
+    var k = 0
+    while k < pad:
+        push(out, 0)
+        k = k + 1
+    return
+
+// tar_pax_path extracts the "path" value from a pax extended header.
+dfn tar_pax_path(rec: Str) -> Str:
+    var out = ""
+    var pos = 0
+    while pos < len(rec):
+        var sp = pos
+        while sp < len(rec) and rec[sp] != 32:
+            sp = sp + 1
+        if sp >= len(rec):
+            return out
+        var total = 0
+        var q = pos
+        var okLen = true
+        while q < sp:
+            if rec[q] < 48 or rec[q] > 57:
+                okLen = false
+            else:
+                total = total * 10 + (rec[q] - 48)
+            q = q + 1
+        if not okLen or total <= 0 or pos + total > len(rec):
+            return out
+        var eq = sp + 1
+        while eq < pos + total and rec[eq] != 61:
+            eq = eq + 1
+        if eq < pos + total:
+            var key = slice(rec, sp + 1, eq)
+            if key == "path":
+                out = slice(rec, eq + 1, pos + total - 1)
+        pos = pos + total
+    return out
+
+// tar_read parses a TAR archive from memory (uncompressed tar; wrap with
+// gzip_encode/gzip_decode from pkg:compress for .tar.gz).
+dfn tar_read(data: Str) -> TarArc:
+    var n = len(data)
+    var entries: [TarEntry] = make_array(0, tar_blank())
+    var pos = 0
+    var paxPath = ""
+    var gnuPath = ""
+    var done = false
+    while not done and pos < n:
+        if pos + TAR_BLOCK > n:
+            return tar_fail("tar: truncated header at offset " + str(pos))
+        var allZero = true
+        var k = 0
+        while k < TAR_BLOCK:
+            if data[pos + k] != 0:
+                allZero = false
+            k = k + 1
+        if allZero:
+            done = true
+        else:
+            var stored = tar_octal_val(slice(data, pos + 148, pos + 156))
+            var sum = 0
+            var j = 0
+            while j < TAR_BLOCK:
+                if j >= 148 and j < 156:
+                    sum = sum + 32
+                else:
+                    sum = sum + (data[pos + j] & 255)
+                j = j + 1
+            if sum != stored:
+                return tar_fail("tar: bad header checksum at offset " + str(pos))
+            var rawName = tar_cstr(data, pos, 100)
+            var prefix = tar_cstr(data, pos + 345, 155)
+            var name = rawName
+            if len(prefix) > 0:
+                name = prefix + "/" + rawName
+            var mode = tar_octal_val(slice(data, pos + 100, pos + 108))
+            var size = tar_octal_val(slice(data, pos + 124, pos + 136))
+            var mtime = tar_octal_val(slice(data, pos + 136, pos + 148))
+            var typeflag = data[pos + 156]
+            var dstart = pos + TAR_BLOCK
+            var blocks = (size + TAR_BLOCK - 1) / TAR_BLOCK
+            var next = dstart + blocks * TAR_BLOCK
+            if size < 0 or dstart + size > n:
+                return tar_fail("tar: truncated data for " + name)
+            if typeflag == 76:
+                // GNU long name: payload is the next entry's full path
+                gnuPath = tar_trim_nul(slice(data, dstart, dstart + size))
+            elif typeflag == 120 or typeflag == 88:
+                // pax extended header: key=value records
+                var p = tar_pax_path(slice(data, dstart, dstart + size))
+                if len(p) > 0:
+                    paxPath = p
+            elif typeflag == 103:
+                // pax global header: metadata only, ignored
+                paxPath = ""
+                gnuPath = ""
+            elif typeflag == 48 or typeflag == 0:
+                if len(paxPath) > 0:
+                    name = paxPath
+                elif len(gnuPath) > 0:
+                    name = gnuPath
+                paxPath = ""
+                gnuPath = ""
+                push(entries, TarEntry(name, slice(data, dstart, dstart + size), mode, mtime, false))
+            elif typeflag == 53:
+                if len(paxPath) > 0:
+                    name = paxPath
+                elif len(gnuPath) > 0:
+                    name = gnuPath
+                paxPath = ""
+                gnuPath = ""
+                if len(name) > 0 and name[len(name) - 1] != 47:
+                    name = name + "/"
+                push(entries, TarEntry(name, "", mode, mtime, true))
+            else:
+                // links, devices and other metadata headers are skipped
+                paxPath = ""
+                gnuPath = ""
+            pos = next
+    return TarArc(true, "", entries)
+
+// tar_new creates an empty archive builder.
+dfn tar_new() -> TarBuilder:
+    return TarBuilder(make_array(0, tar_blank()))
+
+// tar_add appends a file with mode 0644 and mtime 0 (deterministic output).
+dfn tar_add(b: TarBuilder, name: Str, data: Str) -> Int:
+    return tar_add_full(b, name, data, 420, 0)
+
+// tar_add_full appends a file with an explicit mode and Unix mtime.
+dfn tar_add_full(b: TarBuilder, name: Str, data: Str, mode: Int, mtime: Int) -> Int:
+    push(b.entries, TarEntry(tar_clean_name(name), data, mode, mtime, false))
+    return len(b.entries) - 1
+
+// tar_add_dir appends a directory entry with mode 0755 and mtime 0.
+dfn tar_add_dir(b: TarBuilder, name: Str) -> Int:
+    push(b.entries, TarEntry(tar_clean_name(name), "", 493, 0, true))
+    return len(b.entries) - 1
+
+// tar_bytes serializes the builder into a TAR archive (two zero blocks
+// terminate the stream).
+dfn tar_bytes(b: TarBuilder) -> Str:
+    var out: [Int] = make_array(0, 0)
+    var i = 0
+    while i < len(b.entries):
+        var e = b.entries[i]
+        var name = tar_clean_name(e.name)
+        var data = e.data
+        var isdir = e.dir
+        if isdir:
+            data = ""
+            if len(name) > 0 and name[len(name) - 1] != 47:
+                name = name + "/"
+        if len(name) > 0:
+            var plan = tar_name_plan(name)
+            var nameField = name
+            var prefixField = ""
+            if plan == 0 - 1:
+                // pax extended header carries the full path
+                var rec = tar_pax_record("path", name)
+                tar_write_header(out, "PaxHeaders/" + str(i), "", 420, len(rec), e.mtime, 120)
+                tar_write_data(out, rec)
+                var cut = name
+                if len(cut) > 100:
+                    cut = slice(cut, len(cut) - 100, len(cut))
+                nameField = cut
+            elif plan > 0:
+                prefixField = slice(name, 0, plan)
+                nameField = slice(name, plan + 1, len(name))
+            var mode = e.mode
+            if isdir and mode == 420:
+                mode = 493
+            var typeflag = 48
+            if isdir:
+                typeflag = 53
+            tar_write_header(out, nameField, prefixField, mode, len(data), e.mtime, typeflag)
+            tar_write_data(out, data)
+        i = i + 1
+    var z = 0
+    while z < TAR_BLOCK * 2:
+        push(out, 0)
+        z = z + 1
+    return str_from_bytes(out)
+
+// tar_find returns the index of the entry named name, or -1.
+dfn tar_find(arc: TarArc, name: Str) -> Int:
+    var i = 0
+    while i < len(arc.entries):
+        if arc.entries[i].name == name:
+            return i
+        i = i + 1
+    return 0 - 1
+
+dfn tar_has(arc: TarArc, name: Str) -> Bool:
+    return tar_find(arc, name) >= 0
+
+// tar_data returns the bytes of name, or "" when missing.
+dfn tar_data(arc: TarArc, name: Str) -> Str:
+    var i = tar_find(arc, name)
+    if i < 0:
+        return ""
+    return arc.entries[i].data
+
+// tar_names returns the entry names in archive order.
+dfn tar_names(arc: TarArc) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var i = 0
+    while i < len(arc.entries):
+        push(out, arc.entries[i].name)
+        i = i + 1
+    return out
+
+dfn tar_count(arc: TarArc) -> Int:
+    return len(arc.entries)
