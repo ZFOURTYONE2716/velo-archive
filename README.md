@@ -1,6 +1,6 @@
 # archive
 
-ZIP and TAR archive reading and writing for Velocode, implemented in pure
+ZIP and TAR archive reading and writing for Velocodex, implemented in pure
 Velo with no compiler intrinsics beyond the standard library. The only
 dependency is `pkg:compress` for deflate.
 
@@ -28,7 +28,7 @@ archive = "github:ZFOURTYONE2716/velo-archive"
 Or through the registry alias:
 
 ```sh
-velocode add archive
+velocodex add archive
 ```
 
 Import the facade without an alias: every public name is prefixed (`zip_`,
@@ -154,16 +154,16 @@ carries `ok`, `err` and `entries`.
 
 ## Requirements
 
-- Velocode with `pkg:` dependency support.
+- Velocodex with `pkg:` dependency support.
 - `compress = "github:ZFOURTYONE2716/velo-compress"` (declared in
-  `velo.toml`, pinned in `velo.lock`). Run `velocode install` once in the
+  `velo.toml`, pinned in `velo.lock`). Run `velocodex install` once in the
   package directory to populate `.velo/cache`.
 - Pure Velo over the standard library; no OS-specific code.
 
 ## Testing
 
 ```sh
-velocode run tests/archive_test.velo
+velocodex run tests/archive_test.velo
 ```
 
 The test is headless and consumes the package through `import "pkg:archive"`
