@@ -7,4 +7,4 @@ entry = "src/archive.velo"
 src = "src"
 
 [dependencies]
-compress = "github:ZFOURTYONE2716/velo-compress"
+compress = "github:velocodex-dev/velo-compress"

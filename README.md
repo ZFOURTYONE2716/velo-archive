@@ -22,7 +22,7 @@ unchanged, and archives produced by those tools decode here.
 ```toml
 # your project's velo.toml
 [dependencies]
-archive = "github:ZFOURTYONE2716/velo-archive"
+archive = "github:velocodex-dev/velo-archive"
 ```
 
 Or through the registry alias:
@@ -155,7 +155,7 @@ carries `ok`, `err` and `entries`.
 ## Requirements
 
 - Velocodex with `pkg:` dependency support.
-- `compress = "github:ZFOURTYONE2716/velo-compress"` (declared in
+- `compress = "github:velocodex-dev/velo-compress"` (declared in
   `velo.toml`, pinned in `velo.lock`). Run `velocodex install` once in the
   package directory to populate `.velo/cache`.
 - Pure Velo over the standard library; no OS-specific code.
